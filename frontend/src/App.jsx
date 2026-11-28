@@ -375,7 +375,7 @@ function App() {
             <span className="brand-mark">
               <WaveMark />
             </span>
-            <span>Talksy</span>
+            <span>ChatWave</span>
           </a>
 
           <span className="status-pill">
@@ -452,7 +452,7 @@ function App() {
           <span className="brand-mark">
             <WaveMark />
           </span>
-          <span>Talksy</span>
+          <span>ChatWave</span>
         </div>
 
         <div className="form-wrap">
