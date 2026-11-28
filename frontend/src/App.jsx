@@ -324,7 +324,7 @@ function App() {
                   <span className="welcome-icon">
                     <Icon name="shield" size={23} />
                   </span>
-                  <h2>Opening Talksy</h2>
+                  <h2>Opening ChatWave</h2>
                   <p>Loading your conversations…</p>
                 </div>
               </div>
@@ -443,7 +443,7 @@ function App() {
 
         <div className="visual-footer">
           <span>MEANINGFUL CONNECTIONS, MADE SIMPLE.</span>
-          <span>© 2026 Talksy</span>
+          <span>© 2026 ChatWave</span>
         </div>
       </section>
 
@@ -702,7 +702,7 @@ function App() {
                       ? otpSent
                         ? 'Reset password'
                         : 'Send reset code'
-                      : 'Sign in to Talksy'}
+                      : 'Sign in to ChatWave'}
               </span>
               <Icon name="arrow" size={19} />
             </button>

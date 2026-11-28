@@ -1287,10 +1287,10 @@ export default function Messenger({ currentUser, onLogout }) {
           try {
             const notification = new Notification(
               message.sender?.displayName ||
-                'New Talksy message',
+                'New ChatWave message',
               {
                 body: String(body || '').slice(0, 180),
-                tag: `talksy-${conversationId}`,
+                tag: `chatwave-${conversationId}`,
               },
             )
 
@@ -1515,7 +1515,7 @@ export default function Messenger({ currentUser, onLogout }) {
         Notification.permission === 'granted'
       ) {
         try {
-          new Notification('Incoming Talksy call', {
+          new Notification('Incoming ChatWave call', {
             body: `${event.caller?.displayName || 'Someone'} is calling you.`,
           })
         } catch {
@@ -1549,7 +1549,7 @@ export default function Messenger({ currentUser, onLogout }) {
         Notification.permission === 'granted'
       ) {
         try {
-          new Notification('Incoming Talksy group call', {
+          new Notification('Incoming ChatWave group call', {
             body: `${event.caller?.displayName || 'Someone'} invited you to a group call.`,
           })
         } catch {
@@ -2665,7 +2665,7 @@ export default function Messenger({ currentUser, onLogout }) {
     const peerName =
       activeOtherUser.displayName ||
       activeOtherUser.userId ||
-      'Talksy user'
+      'ChatWave user'
 
     publishCall({
       callId,
@@ -2937,7 +2937,7 @@ export default function Messenger({ currentUser, onLogout }) {
       const peerName =
         incoming.caller?.displayName ||
         incoming.caller?.userId ||
-        'Talksy user'
+        'ChatWave user'
 
       publishCall({
         callId: incoming.callId,
@@ -3083,7 +3083,7 @@ export default function Messenger({ currentUser, onLogout }) {
                 />
               </svg>
             </span>
-            <span>Talksy</span>
+            <span>chatwave</span>
           </a>
 
           <button
@@ -3138,7 +3138,7 @@ export default function Messenger({ currentUser, onLogout }) {
             </div>
 
             <small>
-              Enter the other person&apos;s exact Talksy user ID or
+              Enter the other person&apos;s exact ChatWave user ID or
               registered email.
             </small>
           </form>
@@ -3280,7 +3280,7 @@ export default function Messenger({ currentUser, onLogout }) {
             }}
           >
             <strong>
-              {profileUser?.displayName || 'Talksy user'}
+              {profileUser?.displayName || 'ChatWave user'}
             </strong>
             <small>
               @{profileUser?.userId || 'user'} · Edit profile
@@ -3683,7 +3683,7 @@ export default function Messenger({ currentUser, onLogout }) {
 
             <p>
               Choose a conversation from the sidebar or start a new one
-              using another person&apos;s Talksy user ID or email address.
+              using another person&apos;s ChatWave user ID or email address.
             </p>
 
             <button
@@ -3773,7 +3773,7 @@ export default function Messenger({ currentUser, onLogout }) {
 
                       <span>
                         <strong>
-                          {person.displayName || person.userId || 'Talksy user'}
+                          {person.displayName || person.userId || 'ChatWave user'}
                         </strong>
                         <small>@{person.userId || 'user'}</small>
                       </span>
@@ -3940,7 +3940,7 @@ export default function Messenger({ currentUser, onLogout }) {
             <p>
               {incomingGroupCall.caller?.displayName ||
                 incomingGroupCall.caller?.userId ||
-                'A Talksy user'}{' '}
+                'A ChatWave user'}{' '}
               invited you to a group call.
             </p>
 
@@ -3988,7 +3988,7 @@ export default function Messenger({ currentUser, onLogout }) {
             <p>
               {incomingCall.caller?.displayName ||
                 incomingCall.caller?.userId ||
-                'A Talksy user'}{' '}
+                'A ChatWave user'}{' '}
               is calling.
             </p>
 
