@@ -23,6 +23,17 @@ const MAX_AVATAR_BYTES = 5 * 1024 * 1024
 const FILE_ACCEPT =
   '.jpg,.jpeg,.png,.gif,.webp,.avif,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx'
 
+const WEBRTC_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+]
+
+// Keep mesh video modest so each phone uploads at most three 360p streams.
+const GROUP_VIDEO_CONSTRAINTS = {
+  width: { ideal: 640, max: 640 },
+  height: { ideal: 360, max: 360 },
+  frameRate: { ideal: 24, max: 24 },
+}
+
 function getId(value) {
   if (!value) return ''
   return String(value._id || value.id || value)
@@ -185,6 +196,13 @@ function Icon({ name, size = 20 }) {
         <path d="M4 21a8 8 0 0 1 16 0" />
       </>
     ),
+    users: (
+      <>
+        <path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+        <circle cx="10" cy="7" r="4" />
+        <path d="M20 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
+      </>
+    ),
     bell: (
       <>
         <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" />
@@ -342,6 +360,59 @@ function Avatar({ user, name = '', className = '' }) {
   )
 }
 
+
+function StreamVideo({ stream, label, muted = false, local = false }) {
+  const videoRef = useRef(null)
+
+  useEffect(() => {
+    const video = videoRef.current
+
+    if (video) {
+      video.srcObject = stream || null
+      if (stream) {
+        void video.play().catch(() => {})
+      }
+    }
+
+    return () => {
+      if (video) video.srcObject = null
+    }
+  }, [stream])
+
+  return (
+    <div className={`feature-group-video-tile ${local ? 'local' : ''}`}>
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={muted}
+      />
+      <span>{label}</span>
+    </div>
+  )
+}
+
+function StreamAudio({ stream }) {
+  const audioRef = useRef(null)
+
+  useEffect(() => {
+    const audio = audioRef.current
+
+    if (audio) {
+      audio.srcObject = stream || null
+      if (stream) {
+        void audio.play().catch(() => {})
+      }
+    }
+
+    return () => {
+      if (audio) audio.srcObject = null
+    }
+  }, [stream])
+
+  return <audio ref={audioRef} autoPlay />
+}
+
 export default function Messenger({ currentUser, onLogout }) {
   const [profileUser, setProfileUser] = useState(currentUser)
   const currentUserId = getId(profileUser)
@@ -354,6 +425,10 @@ export default function Messenger({ currentUser, onLogout }) {
   const conversationsRef = useRef([])
   const callRef = useRef(null)
   const incomingCallRef = useRef(null)
+  const groupCallRef = useRef(null)
+  const incomingGroupCallRef = useRef(null)
+  const groupPeerConnectionsRef = useRef(new Map())
+  const pendingGroupIceRef = useRef(new Map())
   const pcRef = useRef(null)
   const localStreamRef = useRef(null)
   const pendingIceRef = useRef(new Map())
@@ -382,6 +457,11 @@ export default function Messenger({ currentUser, onLogout }) {
   )
   const [incomingCall, setIncomingCall] = useState(null)
   const [callState, setCallState] = useState(null)
+  const [incomingGroupCall, setIncomingGroupCall] = useState(null)
+  const [groupCallState, setGroupCallState] = useState(null)
+  const [groupRemoteStreams, setGroupRemoteStreams] = useState([])
+  const [showGroupCallInvite, setShowGroupCallInvite] = useState(false)
+  const [selectedGroupInvitees, setSelectedGroupInvitees] = useState([])
   const [localStream, setLocalStream] = useState(null)
   const [remoteStream, setRemoteStream] = useState(null)
   const [muted, setMuted] = useState(false)
@@ -394,6 +474,37 @@ export default function Messenger({ currentUser, onLogout }) {
   const publishCall = useCallback((next) => {
     callRef.current = next
     setCallState(next)
+  }, [])
+
+  const publishGroupCall = useCallback((next) => {
+    groupCallRef.current = next
+    setGroupCallState(next)
+  }, [])
+
+  const resetGroupCall = useCallback(() => {
+    for (const peer of groupPeerConnectionsRef.current.values()) {
+      try {
+        peer.close()
+      } catch {
+        // A peer connection may already be closed.
+      }
+    }
+
+    groupPeerConnectionsRef.current.clear()
+    pendingGroupIceRef.current.clear()
+
+    localStreamRef.current?.getTracks().forEach((track) => track.stop())
+    localStreamRef.current = null
+
+    groupCallRef.current = null
+    incomingGroupCallRef.current = null
+
+    setLocalStream(null)
+    setGroupRemoteStreams([])
+    setGroupCallState(null)
+    setIncomingGroupCall(null)
+    setMuted(false)
+    setCameraOff(false)
   }, [])
 
   const resetCall = useCallback(() => {
@@ -483,6 +594,30 @@ export default function Messenger({ currentUser, onLogout }) {
     })
   }, [conversations, currentUserId, search])
 
+  const knownContacts = useMemo(() => {
+    const contacts = new Map()
+
+    for (const conversation of conversations) {
+      if (conversation.isGroup) continue
+
+      for (const participant of conversation.participants || []) {
+        const id = getId(participant)
+
+        if (!id || id === currentUserId) continue
+
+        if (!contacts.has(id)) {
+          contacts.set(id, participant)
+        }
+      }
+    }
+
+    return [...contacts.values()].sort((left, right) =>
+      String(left.displayName || left.userId || '').localeCompare(
+        String(right.displayName || right.userId || ''),
+      ),
+    )
+  }, [conversations, currentUserId])
+
   const activeOtherUser = activeConversation?.participants?.find(
     (participant) => getId(participant) !== currentUserId,
   )
@@ -519,7 +654,11 @@ export default function Messenger({ currentUser, onLogout }) {
 
         setConversations(items)
 
-        if (items.length) {
+        const isCompactDevice = window.matchMedia(
+          '(max-width: 820px), (max-device-width: 820px)',
+        ).matches
+
+        if (items.length && !isCompactDevice) {
           setLoadingMessages(true)
           setActiveId(getId(items[0]))
         }
@@ -578,9 +717,7 @@ export default function Messenger({ currentUser, onLogout }) {
       }
 
       const peer = new RTCPeerConnection({
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-        ],
+        iceServers: WEBRTC_ICE_SERVERS,
       })
 
       pcRef.current = peer
@@ -821,6 +958,242 @@ export default function Messenger({ currentUser, onLogout }) {
     }
   }, [])
 
+  const flushPendingGroupIce = useCallback(
+    async (callId, peerId, peer) => {
+      const key = `${callId}:${peerId}`
+      const candidates = pendingGroupIceRef.current.get(key) || []
+      pendingGroupIceRef.current.delete(key)
+
+      for (const candidate of candidates) {
+        try {
+          await peer.addIceCandidate(candidate)
+        } catch (iceError) {
+          console.warn(
+            'Could not add a queued group-call candidate:',
+            iceError.message,
+          )
+        }
+      }
+    },
+    [],
+  )
+
+  const ensureGroupPeerConnection = useCallback(
+    async (peerUser, createOffer = false) => {
+      const active = groupCallRef.current
+      const peerId = getId(peerUser)
+
+      if (!active || !peerId || peerId === currentUserId) return null
+
+      let peer = groupPeerConnectionsRef.current.get(peerId)
+
+      if (!peer) {
+        if (typeof RTCPeerConnection === 'undefined') {
+          throw new Error('This browser does not support WebRTC calls.')
+        }
+
+        peer = new RTCPeerConnection({
+          iceServers: WEBRTC_ICE_SERVERS,
+          bundlePolicy: 'max-bundle',
+        })
+
+        groupPeerConnectionsRef.current.set(peerId, peer)
+
+        for (const track of localStreamRef.current?.getTracks() || []) {
+          peer.addTrack(track, localStreamRef.current)
+        }
+
+        peer.onicecandidate = (event) => {
+          if (!event.candidate) return
+
+          getSocket().emit('call:group:ice-candidate', {
+            callId: active.callId,
+            toUserId: peerId,
+            candidate: event.candidate.toJSON
+              ? event.candidate.toJSON()
+              : event.candidate,
+          })
+        }
+
+        peer.ontrack = (event) => {
+          let stream = event.streams?.[0]
+
+          if (!stream) {
+            stream = new MediaStream()
+            stream.addTrack(event.track)
+          }
+
+          setGroupRemoteStreams((previous) => {
+            const existing = previous.find(
+              (item) => item.userId === peerId,
+            )
+
+            if (existing) {
+              return previous.map((item) =>
+                item.userId === peerId
+                  ? { ...item, stream }
+                  : item,
+              )
+            }
+
+            return [
+              ...previous,
+              {
+                userId: peerId,
+                user: peerUser,
+                stream,
+              },
+            ]
+          })
+        }
+
+        peer.onconnectionstatechange = () => {
+          const current = groupCallRef.current
+          if (current?.callId !== active.callId) return
+
+          if (peer.connectionState === 'connected') {
+            publishGroupCall({
+              ...current,
+              phase: 'connected',
+            })
+          }
+
+          if (peer.connectionState === 'failed') {
+            setNotice(
+              'A participant could not connect. Their network may require a TURN relay.',
+            )
+          }
+        }
+      }
+
+      if (createOffer && !peer.localDescription) {
+        const offer = await peer.createOffer()
+        await peer.setLocalDescription(offer)
+
+        getSocket().emit('call:group:offer', {
+          callId: active.callId,
+          toUserId: peerId,
+          offer: {
+            type: peer.localDescription.type,
+            sdp: peer.localDescription.sdp,
+          },
+        })
+      }
+
+      return peer
+    },
+    [currentUserId, publishGroupCall],
+  )
+
+  const handleGroupRemoteOffer = useCallback(
+    async (event) => {
+      const active = groupCallRef.current
+
+      if (
+        !active ||
+        active.callId !== event?.callId ||
+        !event.fromUserId ||
+        !event.offer
+      ) {
+        return
+      }
+
+      try {
+        const peer = await ensureGroupPeerConnection(
+          event.fromUser || { id: event.fromUserId },
+        )
+
+        if (!peer) return
+
+        await peer.setRemoteDescription(event.offer)
+        await flushPendingGroupIce(
+          event.callId,
+          event.fromUserId,
+          peer,
+        )
+
+        const answer = await peer.createAnswer()
+        await peer.setLocalDescription(answer)
+
+        getSocket().emit('call:group:answer', {
+          callId: event.callId,
+          toUserId: event.fromUserId,
+          answer: {
+            type: peer.localDescription.type,
+            sdp: peer.localDescription.sdp,
+          },
+        })
+      } catch (callError) {
+        setError(
+          callError.message ||
+            'Could not establish a group-call connection.',
+        )
+      }
+    },
+    [ensureGroupPeerConnection, flushPendingGroupIce],
+  )
+
+  const handleGroupRemoteAnswer = useCallback(
+    async (event) => {
+      const active = groupCallRef.current
+      const peer = groupPeerConnectionsRef.current.get(
+        event?.fromUserId,
+      )
+
+      if (
+        !active ||
+        active.callId !== event?.callId ||
+        !peer ||
+        !event.answer
+      ) {
+        return
+      }
+
+      try {
+        await peer.setRemoteDescription(event.answer)
+        await flushPendingGroupIce(
+          event.callId,
+          event.fromUserId,
+          peer,
+        )
+      } catch (callError) {
+        setError(
+          callError.message ||
+            'Could not complete a group-call connection.',
+        )
+      }
+    },
+    [flushPendingGroupIce],
+  )
+
+  const handleGroupRemoteCandidate = useCallback(async (event) => {
+    if (!event?.candidate || !event.fromUserId) return
+
+    const active = groupCallRef.current
+    if (!active || active.callId !== event.callId) return
+
+    const peer = groupPeerConnectionsRef.current.get(
+      event.fromUserId,
+    )
+
+    if (!peer || !peer.remoteDescription) {
+      const key = `${event.callId}:${event.fromUserId}`
+      const queued = pendingGroupIceRef.current.get(key) || []
+      queued.push(event.candidate)
+      pendingGroupIceRef.current.set(key, queued)
+      return
+    }
+
+    try {
+      await peer.addIceCandidate(event.candidate)
+    } catch (iceError) {
+      console.warn(
+        'Could not add a group-call network candidate:',
+        iceError.message,
+      )
+    }
+  }, [])
+
   useEffect(() => {
     const socket = getSocket()
 
@@ -914,10 +1287,10 @@ export default function Messenger({ currentUser, onLogout }) {
           try {
             const notification = new Notification(
               message.sender?.displayName ||
-                'New ChatWave message',
+                'New Talksy message',
               {
                 body: String(body || '').slice(0, 180),
-                tag: `chatwave-${conversationId}`,
+                tag: `talksy-${conversationId}`,
               },
             )
 
@@ -1120,7 +1493,12 @@ export default function Messenger({ currentUser, onLogout }) {
     function handleIncomingCall(event) {
       if (!event?.callId) return
 
-      if (callRef.current || incomingCallRef.current) {
+      if (
+        callRef.current ||
+        incomingCallRef.current ||
+        groupCallRef.current ||
+        incomingGroupCallRef.current
+      ) {
         socket.emit('call:reject', {
           callId: event.callId,
           reason: 'busy',
@@ -1137,12 +1515,210 @@ export default function Messenger({ currentUser, onLogout }) {
         Notification.permission === 'granted'
       ) {
         try {
-          new Notification('Incoming ChatWave call', {
+          new Notification('Incoming Talksy call', {
             body: `${event.caller?.displayName || 'Someone'} is calling you.`,
           })
         } catch {
           // Browser notifications may be restricted.
         }
+      }
+    }
+
+    function handleIncomingGroupCall(event) {
+      if (!event?.callId) return
+
+      if (
+        callRef.current ||
+        incomingCallRef.current ||
+        groupCallRef.current ||
+        incomingGroupCallRef.current
+      ) {
+        socket.emit('call:group:reject', {
+          callId: event.callId,
+          reason: 'busy',
+        })
+        return
+      }
+
+      incomingGroupCallRef.current = event
+      setIncomingGroupCall(event)
+
+      if (
+        document.visibilityState === 'hidden' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        try {
+          new Notification('Incoming Talksy group call', {
+            body: `${event.caller?.displayName || 'Someone'} invited you to a group call.`,
+          })
+        } catch {
+          // Browser notifications may be restricted.
+        }
+      }
+    }
+
+    function handleGroupCallStarted(event) {
+      if (groupCallRef.current?.callId !== event?.callId) return
+
+      const current = groupCallRef.current
+      const unavailable = (event.unavailable || []).map((person) => ({
+        ...person,
+        id: getId(person),
+      }))
+
+      publishGroupCall({
+        ...current,
+        phase: 'ringing',
+        participants: [
+          ...(event.participants || current.participants || []),
+          ...unavailable,
+        ],
+      })
+
+      if (unavailable.length) {
+        setNotice(
+          `${unavailable.length} selected contact(s) are offline or busy and were not invited.`,
+        )
+      }
+    }
+
+    function handleGroupCallJoined(event) {
+      if (groupCallRef.current?.callId !== event?.callId) return
+
+      const current = groupCallRef.current
+      const local = {
+        id: currentUserId,
+        displayName: currentUser?.displayName || 'You',
+        userId: currentUser?.userId || '',
+        avatarUrl: currentUser?.avatarUrl || '',
+        status: 'joined',
+        role: current.role === 'host' ? 'host' : 'participant',
+      }
+
+      publishGroupCall({
+        ...current,
+        phase: 'connecting',
+        participants: [
+          local,
+          ...(event.participants || []),
+        ],
+      })
+
+      for (const participant of event.participants || []) {
+        void ensureGroupPeerConnection(participant).catch((peerError) => {
+          setError(
+            peerError.message || 'Could not prepare a group-call connection.',
+          )
+        })
+      }
+    }
+
+    function handleGroupPeerJoined(event) {
+      if (
+        groupCallRef.current?.callId !== event?.callId ||
+        !event.user
+      ) {
+        return
+      }
+
+      publishGroupCall({
+        ...groupCallRef.current,
+        participants: [
+          ...(groupCallRef.current.participants || []).filter(
+            (person) => getId(person) !== getId(event.user),
+          ),
+          { ...event.user, status: 'joined' },
+        ],
+      })
+
+      void ensureGroupPeerConnection(event.user, true).catch((peerError) => {
+        setError(
+          peerError.message || 'Could not connect to a group participant.',
+        )
+      })
+    }
+
+    function handleGroupParticipantStatus(event) {
+      if (groupCallRef.current?.callId !== event?.callId) return
+
+      const previous = groupCallRef.current.participants || []
+      const eventParticipants = event.participants || []
+      const nextById = new Map(
+        previous.map((person) => [getId(person), person]),
+      )
+
+      for (const person of eventParticipants) {
+        const id = getId(person)
+        if (id) {
+          nextById.set(id, {
+            ...nextById.get(id),
+            ...person,
+          })
+        }
+      }
+
+      const changedId = String(event.userId || '')
+      if (changedId && nextById.has(changedId)) {
+        nextById.set(changedId, {
+          ...nextById.get(changedId),
+          status: event.status,
+        })
+      }
+
+      publishGroupCall({
+        ...groupCallRef.current,
+        participants: [...nextById.values()],
+      })
+    }
+
+    function handleGroupPeerLeft(event) {
+      if (groupCallRef.current?.callId !== event?.callId) return
+
+      const peerId = String(event.userId || '')
+      const peer = groupPeerConnectionsRef.current.get(peerId)
+
+      try {
+        peer?.close()
+      } catch {
+        // The peer may already be closed.
+      }
+
+      groupPeerConnectionsRef.current.delete(peerId)
+
+      setGroupRemoteStreams((previous) =>
+        previous.filter((item) => item.userId !== peerId),
+      )
+
+      publishGroupCall({
+        ...groupCallRef.current,
+        participants: (groupCallRef.current.participants || []).map(
+          (person) =>
+            getId(person) === peerId
+              ? { ...person, status: 'left' }
+              : person,
+        ),
+      })
+    }
+
+    function handleGroupCallEnded(event) {
+      if (incomingGroupCallRef.current?.callId === event?.callId) {
+        incomingGroupCallRef.current = null
+        setIncomingGroupCall(null)
+      }
+
+      if (groupCallRef.current?.callId !== event?.callId) return
+
+      resetGroupCall()
+
+      if (event.reason === 'unanswered' || event.reason === 'missed') {
+        setNotice('No one joined the group call.')
+      } else if (event.reason === 'declined') {
+        setNotice('The group call was declined.')
+      } else if (event.reason === 'connection-lost') {
+        setNotice('The group-call host lost connection.')
+      } else if (event.reason === 'ended') {
+        setNotice('The group call ended.')
       }
     }
 
@@ -1190,12 +1766,18 @@ export default function Messenger({ currentUser, onLogout }) {
     function handleCallProblem(event) {
       if (
         event?.callId &&
-        callRef.current?.callId !== event.callId
+        callRef.current?.callId !== event.callId &&
+        groupCallRef.current?.callId !== event.callId
       ) {
         return
       }
 
-      resetCall()
+      if (groupCallRef.current?.callId === event?.callId) {
+        resetGroupCall()
+      } else {
+        resetCall()
+      }
+
       setError(event?.message || 'The call could not be completed.')
     }
 
@@ -1239,9 +1821,19 @@ export default function Messenger({ currentUser, onLogout }) {
     }
 
     function handleSocketConnectError(socketError) {
+      const hadActiveCall = Boolean(
+        callRef.current || groupCallRef.current,
+      )
+
       if (callRef.current) {
         resetCall()
+      }
 
+      if (groupCallRef.current) {
+        resetGroupCall()
+      }
+
+      if (hadActiveCall) {
         setError(
           socketError?.message ||
             'Realtime connection failed. Check your connection and sign in again if needed.',
@@ -1260,6 +1852,16 @@ export default function Messenger({ currentUser, onLogout }) {
     socket.on('conversation:read', handleConversationRead)
 
     socket.on('call:incoming', handleIncomingCall)
+    socket.on('call:group:incoming', handleIncomingGroupCall)
+    socket.on('call:group:started', handleGroupCallStarted)
+    socket.on('call:group:joined', handleGroupCallJoined)
+    socket.on('call:group:peer-joined', handleGroupPeerJoined)
+    socket.on('call:group:participant-status', handleGroupParticipantStatus)
+    socket.on('call:group:peer-left', handleGroupPeerLeft)
+    socket.on('call:group:ended', handleGroupCallEnded)
+    socket.on('call:group:offer', handleGroupRemoteOffer)
+    socket.on('call:group:answer', handleGroupRemoteAnswer)
+    socket.on('call:group:ice-candidate', handleGroupRemoteCandidate)
     socket.on('call:accepted', handleCallAccepted)
     socket.on('call:offer', handleRemoteOffer)
     socket.on('call:answer', handleRemoteAnswer)
@@ -1290,6 +1892,16 @@ export default function Messenger({ currentUser, onLogout }) {
       socket.off('conversation:read', handleConversationRead)
 
       socket.off('call:incoming', handleIncomingCall)
+      socket.off('call:group:incoming', handleIncomingGroupCall)
+      socket.off('call:group:started', handleGroupCallStarted)
+      socket.off('call:group:joined', handleGroupCallJoined)
+      socket.off('call:group:peer-joined', handleGroupPeerJoined)
+      socket.off('call:group:participant-status', handleGroupParticipantStatus)
+      socket.off('call:group:peer-left', handleGroupPeerLeft)
+      socket.off('call:group:ended', handleGroupCallEnded)
+      socket.off('call:group:offer', handleGroupRemoteOffer)
+      socket.off('call:group:answer', handleGroupRemoteAnswer)
+      socket.off('call:group:ice-candidate', handleGroupRemoteCandidate)
       socket.off('call:accepted', handleCallAccepted)
       socket.off('call:offer', handleRemoteOffer)
       socket.off('call:answer', handleRemoteAnswer)
@@ -1304,8 +1916,20 @@ export default function Messenger({ currentUser, onLogout }) {
       socket.off('connect', refreshAfterReconnect)
       socket.off('connect_error', handleSocketConnectError)
 
+      if (groupCallRef.current) {
+        const activeGroup = groupCallRef.current
+
+        socket.emit(
+          activeGroup.role === 'host'
+            ? 'call:group:end'
+            : 'call:group:leave',
+          { callId: activeGroup.callId },
+        )
+      }
+
       disconnectSocket()
       resetCall()
+      resetGroupCall()
 
       if (
         recorderRef.current &&
@@ -1320,11 +1944,18 @@ export default function Messenger({ currentUser, onLogout }) {
     }
   }, [
     currentUserId,
+    currentUser,
     loadConversations,
     handleRemoteAnswer,
     handleRemoteCandidate,
     handleRemoteOffer,
     resetCall,
+    resetGroupCall,
+    publishGroupCall,
+    ensureGroupPeerConnection,
+    handleGroupRemoteOffer,
+    handleGroupRemoteAnswer,
+    handleGroupRemoteCandidate,
     startCallerMedia,
   ])
 
@@ -2019,8 +2650,13 @@ export default function Messenger({ currentUser, onLogout }) {
       return
     }
 
-    if (callRef.current || incomingCallRef.current) {
-      setError('Finish the current call before starting another one.')
+    if (
+      callRef.current ||
+      incomingCallRef.current ||
+      groupCallRef.current ||
+      incomingGroupCallRef.current
+    ) {
+      setError('Finish your current call before starting another one.')
       return
     }
 
@@ -2029,7 +2665,7 @@ export default function Messenger({ currentUser, onLogout }) {
     const peerName =
       activeOtherUser.displayName ||
       activeOtherUser.userId ||
-      'ChatWave user'
+      'Talksy user'
 
     publishCall({
       callId,
@@ -2050,10 +2686,229 @@ export default function Messenger({ currentUser, onLogout }) {
     })
   }
 
+  async function startGroupCall(mode) {
+    const participantIds = [...new Set(selectedGroupInvitees)].slice(0, 3)
+
+    if (!participantIds.length) {
+      setError('Select at least one contact to start a group call.')
+      return
+    }
+
+    if (
+      callRef.current ||
+      incomingCallRef.current ||
+      groupCallRef.current ||
+      incomingGroupCallRef.current
+    ) {
+      setError('Finish your current call before starting another one.')
+      return
+    }
+
+    setError('')
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error(
+          'Allow microphone and camera access in a supported browser to make calls.',
+        )
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: mode === 'video' ? GROUP_VIDEO_CONSTRAINTS : false,
+      })
+
+      const invitees = participantIds
+        .map((id) => knownContacts.find((person) => getId(person) === id))
+        .filter(Boolean)
+
+      if (!invitees.length) {
+        stream.getTracks().forEach((track) => track.stop())
+        throw new Error('The selected contacts are no longer available.')
+      }
+
+      const callId = makeCallId()
+      const host = {
+        id: currentUserId,
+        displayName: profileUser?.displayName || 'You',
+        userId: profileUser?.userId || '',
+        avatarUrl: profileUser?.avatarUrl || '',
+        status: 'joined',
+        role: 'host',
+      }
+
+      localStreamRef.current = stream
+      setLocalStream(stream)
+      setGroupRemoteStreams([])
+
+      publishGroupCall({
+        callId,
+        conversationId: activeId,
+        mode,
+        role: 'host',
+        phase: 'calling',
+        peerName: 'Group call',
+        participants: [
+          host,
+          ...invitees.map((person) => ({
+            ...person,
+            id: getId(person),
+            status: 'invited',
+            role: 'participant',
+          })),
+        ],
+      })
+
+      setShowGroupCallInvite(false)
+      connectSocket().emit('call:group:start', {
+        callId,
+        conversationId: activeId,
+        mode,
+        participantIds,
+      })
+    } catch (callError) {
+      resetGroupCall()
+      setError(
+        callError.message ||
+          'Could not start the group call. Check microphone and camera permissions.',
+      )
+    }
+  }
+
+  async function acceptIncomingGroupCall() {
+    const incoming = incomingGroupCallRef.current
+
+    if (!incoming) return
+
+    if (callRef.current || incomingCallRef.current) {
+      getSocket().emit('call:group:reject', {
+        callId: incoming.callId,
+        reason: 'busy',
+      })
+      incomingGroupCallRef.current = null
+      setIncomingGroupCall(null)
+      return
+    }
+
+    setError('')
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error(
+          'This browser cannot access the microphone or camera.',
+        )
+      }
+
+      const mode = incoming.mode === 'video' ? 'video' : 'audio'
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: mode === 'video' ? GROUP_VIDEO_CONSTRAINTS : false,
+      })
+
+      if (incomingGroupCallRef.current?.callId !== incoming.callId) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+
+      localStreamRef.current = stream
+      setLocalStream(stream)
+      setGroupRemoteStreams([])
+
+      publishGroupCall({
+        callId: incoming.callId,
+        conversationId: incoming.conversationId || '',
+        mode,
+        role: 'participant',
+        phase: 'connecting',
+        peerName: 'Group call',
+        participants: [
+          {
+            id: currentUserId,
+            displayName: profileUser?.displayName || 'You',
+            userId: profileUser?.userId || '',
+            avatarUrl: profileUser?.avatarUrl || '',
+            status: 'joined',
+            role: 'participant',
+          },
+          ...(incoming.participants || []),
+        ],
+      })
+
+      incomingGroupCallRef.current = null
+      setIncomingGroupCall(null)
+
+      connectSocket().emit('call:group:accept', {
+        callId: incoming.callId,
+      })
+
+      if (
+        incoming.conversationId &&
+        conversationsRef.current.some(
+          (conversation) =>
+            getId(conversation) === incoming.conversationId,
+        )
+      ) {
+        setLoadingMessages(true)
+        setActiveId(incoming.conversationId)
+      }
+    } catch (callError) {
+      getSocket().emit('call:group:reject', {
+        callId: incoming.callId,
+        reason: 'media-error',
+      })
+
+      resetGroupCall()
+      setError(
+        callError.message ||
+          'Could not access the microphone or camera. Check browser permissions.',
+      )
+    }
+  }
+
+  function rejectIncomingGroupCall() {
+    const incoming = incomingGroupCallRef.current
+
+    if (incoming) {
+      getSocket().emit('call:group:reject', {
+        callId: incoming.callId,
+        reason: 'rejected',
+      })
+    }
+
+    incomingGroupCallRef.current = null
+    setIncomingGroupCall(null)
+  }
+
+  function leaveGroupCall() {
+    const active = groupCallRef.current
+
+    if (active) {
+      getSocket().emit(
+        active.role === 'host'
+          ? 'call:group:end'
+          : 'call:group:leave',
+        { callId: active.callId },
+      )
+    }
+
+    resetGroupCall()
+    setNotice('You left the group call.')
+  }
+
   async function acceptIncomingCall() {
     const incoming = incomingCallRef.current
 
     if (!incoming) return
+
+    if (groupCallRef.current || incomingGroupCallRef.current) {
+      getSocket().emit('call:reject', {
+        callId: incoming.callId,
+        reason: 'busy',
+      })
+      incomingCallRef.current = null
+      setIncomingCall(null)
+      return
+    }
 
     setError('')
 
@@ -2082,7 +2937,7 @@ export default function Messenger({ currentUser, onLogout }) {
       const peerName =
         incoming.caller?.displayName ||
         incoming.caller?.userId ||
-        'ChatWave user'
+        'Talksy user'
 
       publishCall({
         callId: incoming.callId,
@@ -2178,8 +3033,20 @@ export default function Messenger({ currentUser, onLogout }) {
         })
       }
 
+      if (groupCallRef.current) {
+        const activeGroup = groupCallRef.current
+
+        getSocket().emit(
+          activeGroup.role === 'host'
+            ? 'call:group:end'
+            : 'call:group:leave',
+          { callId: activeGroup.callId },
+        )
+      }
+
       disconnectSocket()
       resetCall()
+      resetGroupCall()
 
       await onLogout()
     } catch (logoutError) {
@@ -2192,7 +3059,9 @@ export default function Messenger({ currentUser, onLogout }) {
   }
 
   return (
-    <main className="messenger-shell feature-messenger-shell">
+    <main
+      className={`messenger-shell feature-messenger-shell ${activeId ? 'has-active-chat' : ''}`}
+    >
       <aside
         className={`messenger-sidebar ${activeId ? 'has-active' : ''}`}
       >
@@ -2214,7 +3083,7 @@ export default function Messenger({ currentUser, onLogout }) {
                 />
               </svg>
             </span>
-            <span>chatwave</span>
+            <span>Talksy</span>
           </a>
 
           <button
@@ -2269,7 +3138,7 @@ export default function Messenger({ currentUser, onLogout }) {
             </div>
 
             <small>
-              Enter the other person&apos;s exact ChatWave user ID or
+              Enter the other person&apos;s exact Talksy user ID or
               registered email.
             </small>
           </form>
@@ -2411,7 +3280,7 @@ export default function Messenger({ currentUser, onLogout }) {
             }}
           >
             <strong>
-              {profileUser?.displayName || 'ChatWave user'}
+              {profileUser?.displayName || 'Talksy user'}
             </strong>
             <small>
               @{profileUser?.userId || 'user'} · Edit profile
@@ -2490,7 +3359,7 @@ export default function Messenger({ currentUser, onLogout }) {
                       className="icon-button"
                       type="button"
                       onClick={() => startCall('audio')}
-                      disabled={Boolean(callState || incomingCall)}
+                      disabled={Boolean(callState || incomingCall || groupCallState || incomingGroupCall)}
                       aria-label="Start voice call"
                       title="Voice call"
                     >
@@ -2501,7 +3370,7 @@ export default function Messenger({ currentUser, onLogout }) {
                       className="icon-button"
                       type="button"
                       onClick={() => startCall('video')}
-                      disabled={Boolean(callState || incomingCall)}
+                      disabled={Boolean(callState || incomingCall || groupCallState || incomingGroupCall)}
                       aria-label="Start video call"
                       title="Video call"
                     >
@@ -2509,6 +3378,21 @@ export default function Messenger({ currentUser, onLogout }) {
                     </button>
                   </>
                 )}
+
+                <button
+                  className="icon-button feature-group-call-trigger"
+                  type="button"
+                  onClick={() => {
+                    setSelectedGroupInvitees([])
+                    setShowGroupCallInvite(true)
+                    setError('')
+                  }}
+                  disabled={Boolean(callState || incomingCall || groupCallState || incomingGroupCall)}
+                  aria-label="Start a group call"
+                  title="Start a group call (up to 4 people)"
+                >
+                  <Icon name="users" size={18} />
+                </button>
 
                 <button
                   className="icon-button"
@@ -2799,7 +3683,7 @@ export default function Messenger({ currentUser, onLogout }) {
 
             <p>
               Choose a conversation from the sidebar or start a new one
-              using another person&apos;s ChatWave user ID or email address.
+              using another person&apos;s Talksy user ID or email address.
             </p>
 
             <button
@@ -2822,6 +3706,131 @@ export default function Messenger({ currentUser, onLogout }) {
           </div>
         )}
       </section>
+
+      {showGroupCallInvite && (
+        <div
+          className="feature-modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setShowGroupCallInvite(false)
+            }
+          }}
+        >
+          <section
+            className="feature-modal feature-group-invite-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="group-invite-title"
+          >
+            <button
+              type="button"
+              className="feature-modal-close"
+              onClick={() => setShowGroupCallInvite(false)}
+              aria-label="Close group call setup"
+            >
+              ×
+            </button>
+
+            <h2 id="group-invite-title">Start a group call</h2>
+            <p>
+              Choose up to three contacts. You will be the fourth person at
+              most.
+            </p>
+
+            <div className="feature-group-contact-list">
+              {knownContacts.length ? (
+                knownContacts.map((person) => {
+                  const id = getId(person)
+                  const checked = selectedGroupInvitees.includes(id)
+                  const disabled =
+                    !checked && selectedGroupInvitees.length >= 3
+
+                  return (
+                    <label
+                      className={`feature-group-contact ${checked ? 'selected' : ''}`}
+                      key={id}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={() => {
+                          setSelectedGroupInvitees((previous) =>
+                            previous.includes(id)
+                              ? previous.filter((item) => item !== id)
+                              : previous.length < 3
+                                ? [...previous, id]
+                                : previous,
+                          )
+                        }}
+                      />
+
+                      <Avatar
+                        user={person}
+                        name={person.displayName || person.userId}
+                      />
+
+                      <span>
+                        <strong>
+                          {person.displayName || person.userId || 'Talksy user'}
+                        </strong>
+                        <small>@{person.userId || 'user'}</small>
+                      </span>
+                    </label>
+                  )
+                })
+              ) : (
+                <div className="messenger-empty small-empty">
+                  <strong>No contacts yet</strong>
+                  <p>
+                    Start a direct conversation first. You can then invite
+                    those contacts to a group call.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="feature-group-invite-footer">
+              <span>
+                {selectedGroupInvitees.length} of 3 contacts selected
+              </span>
+              <div>
+                <button
+                  type="button"
+                  className="feature-group-start-audio"
+                  onClick={() => startGroupCall('audio')}
+                  disabled={
+                    !selectedGroupInvitees.length ||
+                    selectedGroupInvitees.length > 3
+                  }
+                >
+                  <Icon name="phone" size={16} />
+                  Voice call
+                </button>
+                <button
+                  type="button"
+                  className="feature-group-start-video"
+                  onClick={() => startGroupCall('video')}
+                  disabled={
+                    !selectedGroupInvitees.length ||
+                    selectedGroupInvitees.length > 3
+                  }
+                >
+                  <Icon name="video" size={16} />
+                  Video call
+                </button>
+              </div>
+            </div>
+
+            <p className="feature-group-call-note">
+              Group calls use direct browser-to-browser WebRTC connections.
+              Connection quality depends on each participant&apos;s device and
+              network.
+            </p>
+          </section>
+        </div>
+      )}
 
       {showProfile && (
         <div
@@ -2910,6 +3919,54 @@ export default function Messenger({ currentUser, onLogout }) {
         </div>
       )}
 
+      {incomingGroupCall && !callState && !groupCallState && (
+        <div className="feature-call-backdrop">
+          <section
+            className="feature-incoming-call feature-incoming-group-call"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="incoming-group-call-title"
+          >
+            <Avatar
+              user={incomingGroupCall.caller}
+              name={incomingGroupCall.caller?.displayName}
+              className="feature-call-avatar"
+            />
+
+            <h2 id="incoming-group-call-title">
+              Incoming group {incomingGroupCall.mode === 'video' ? 'video' : 'voice'} call
+            </h2>
+
+            <p>
+              {incomingGroupCall.caller?.displayName ||
+                incomingGroupCall.caller?.userId ||
+                'A Talksy user'}{' '}
+              invited you to a group call.
+            </p>
+
+            <div className="feature-call-buttons">
+              <button
+                type="button"
+                className="feature-call-accept"
+                onClick={acceptIncomingGroupCall}
+              >
+                <Icon name="phone" size={17} />
+                Join call
+              </button>
+
+              <button
+                type="button"
+                className="feature-call-end"
+                onClick={rejectIncomingGroupCall}
+              >
+                <Icon name="close" size={17} />
+                Decline
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {incomingCall && !callState && (
         <div className="feature-call-backdrop">
           <section
@@ -2931,7 +3988,7 @@ export default function Messenger({ currentUser, onLogout }) {
             <p>
               {incomingCall.caller?.displayName ||
                 incomingCall.caller?.userId ||
-                'A ChatWave user'}{' '}
+                'A Talksy user'}{' '}
               is calling.
             </p>
 
@@ -2954,6 +4011,168 @@ export default function Messenger({ currentUser, onLogout }) {
                 Decline
               </button>
             </div>
+          </section>
+        </div>
+      )}
+
+      {groupCallState && (
+        <div className="feature-call-backdrop">
+          <section
+            className={`feature-call-window feature-group-call-window ${groupCallState.mode === 'video' ? 'video-call' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="active-group-call-title"
+          >
+            <header>
+              <div>
+                <h2 id="active-group-call-title">Group call</h2>
+                <p>
+                  {groupCallState.phase === 'calling' ||
+                  groupCallState.phase === 'ringing'
+                    ? 'Inviting participants…'
+                    : groupCallState.phase === 'connected'
+                      ? 'Connected'
+                      : 'Connecting participants…'}
+                  {' · '}
+                  {(groupCallState.participants || []).filter(
+                    (person) => person.status === 'joined',
+                  ).length}{' '}
+                  connected
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="feature-modal-close"
+                onClick={leaveGroupCall}
+                aria-label="Leave group call"
+              >
+                ×
+              </button>
+            </header>
+
+            {groupCallState.mode === 'video' ? (
+              <div className="feature-group-video-grid">
+                {localStream && (
+                  <StreamVideo
+                    stream={localStream}
+                    label="You"
+                    muted
+                    local
+                  />
+                )}
+
+                {groupRemoteStreams.map((item) => (
+                  <StreamVideo
+                    key={item.userId}
+                    stream={item.stream}
+                    label={
+                      item.user?.displayName ||
+                      item.user?.userId ||
+                      'Participant'
+                    }
+                  />
+                ))}
+
+                {(groupCallState.participants || [])
+                  .filter(
+                    (person) =>
+                      person.status === 'invited' ||
+                      (person.status === 'joined' &&
+                        !groupRemoteStreams.some(
+                          (item) => item.userId === getId(person),
+                        ) &&
+                        getId(person) !== currentUserId),
+                  )
+                  .map((person) => (
+                    <div
+                      className="feature-group-video-tile feature-group-waiting-tile"
+                      key={getId(person)}
+                    >
+                      <Avatar
+                        user={person}
+                        name={person.displayName || person.userId}
+                      />
+                      <span>
+                        {person.displayName || person.userId || 'Participant'}
+                        {' · '}
+                        {person.status === 'invited' ? 'Ringing…' : 'Connecting…'}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <div className="feature-group-audio-stage">
+                {(groupCallState.participants || []).map((person) => (
+                  <div
+                    className="feature-group-audio-person"
+                    key={getId(person)}
+                  >
+                    <Avatar
+                      user={person}
+                      name={person.displayName || person.userId}
+                      className="feature-call-avatar"
+                    />
+                    <strong>
+                      {getId(person) === currentUserId
+                        ? 'You'
+                        : person.displayName || person.userId || 'Participant'}
+                    </strong>
+                    <small>
+                      {person.status === 'joined'
+                        ? 'Connected'
+                        : person.status === 'invited'
+                          ? 'Calling…'
+                          : person.status}
+                    </small>
+                  </div>
+                ))}
+                {groupRemoteStreams.map((item) => (
+                  <StreamAudio
+                    key={item.userId}
+                    stream={item.stream}
+                  />
+                ))}
+              </div>
+            )}
+
+            <div className="feature-call-controls">
+              <button
+                type="button"
+                className={muted ? 'active' : ''}
+                onClick={toggleMute}
+                disabled={!localStream}
+              >
+                <Icon name="mute" size={18} />
+                {muted ? 'Unmute' : 'Mute'}
+              </button>
+
+              {groupCallState.mode === 'video' && (
+                <button
+                  type="button"
+                  className={cameraOff ? 'active' : ''}
+                  onClick={toggleCamera}
+                  disabled={!localStream}
+                >
+                  <Icon name="camera" size={18} />
+                  {cameraOff ? 'Camera on' : 'Camera off'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="feature-call-end"
+                onClick={leaveGroupCall}
+              >
+                <Icon name="close" size={18} />
+                {groupCallState.role === 'host' ? 'End call for everyone' : 'Leave call'}
+              </button>
+            </div>
+
+            <p className="feature-call-network-note">
+              Peer-to-peer group calling supports up to four people. Some
+              networks need a TURN relay to connect.
+            </p>
           </section>
         </div>
       )}

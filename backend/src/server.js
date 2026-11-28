@@ -27,6 +27,8 @@ const io = new Server(httpServer, {
 const onlineSocketCounts = new Map()
 const callSessions = new Map()
 const callTimeouts = new Map()
+const groupCallSessions = new Map()
+const groupCallTimeouts = new Map()
 const activeCallByUser = new Map()
 
 io.isUserOnline = (userId) =>
@@ -174,6 +176,172 @@ function sendCallEnded(callId, fromUserId, reason = 'ended') {
   })
 
   clearCall(callId)
+}
+
+
+function publicCallUser(user) {
+  if (!user) return null
+
+  return {
+    id: String(user._id || user.id),
+    displayName: user.displayName || 'ChatWave user',
+    userId: user.userId || '',
+    avatarUrl: user.avatarUrl || '',
+  }
+}
+
+function getGroupMemberList(session) {
+  return [...session.members.values()].map((member) => ({
+    ...publicCallUser(member.user),
+    status: member.status,
+    role: member.role || 'participant',
+  }))
+}
+
+function emitGroupStatus(session, userId, status, reason = '') {
+  const payload = {
+    callId: session.callId,
+    userId: String(userId),
+    status,
+    reason,
+    participants: getGroupMemberList(session),
+  }
+
+  for (const member of session.members.values()) {
+    if (member.status === 'joined') {
+      io.to(`user:${member.userId}`).emit(
+        'call:group:participant-status',
+        payload,
+      )
+    }
+  }
+}
+
+function clearGroupCall(callId, reason = 'ended', endedByUserId = '') {
+  const session = groupCallSessions.get(callId)
+
+  if (!session) return null
+
+  groupCallSessions.delete(callId)
+
+  const timeout = groupCallTimeouts.get(callId)
+
+  if (timeout) clearTimeout(timeout)
+  groupCallTimeouts.delete(callId)
+
+  for (const member of session.members.values()) {
+    if (activeCallByUser.get(member.userId) === callId) {
+      activeCallByUser.delete(member.userId)
+    }
+
+    io.to(`user:${member.userId}`).emit('call:group:ended', {
+      callId,
+      reason,
+      endedByUserId: String(endedByUserId || ''),
+    })
+  }
+
+  return session
+}
+
+function removeGroupCallMember(
+  callId,
+  userId,
+  reason = 'left',
+  { notify = true } = {},
+) {
+  const session = groupCallSessions.get(callId)
+
+  if (!session) return null
+
+  const id = String(userId)
+  const member = session.members.get(id)
+
+  if (!member) return null
+
+  if (member.role === 'host') {
+    return clearGroupCall(callId, reason, id)
+  }
+
+  session.members.delete(id)
+
+  if (activeCallByUser.get(id) === callId) {
+    activeCallByUser.delete(id)
+  }
+
+  if (notify) {
+    for (const participant of session.members.values()) {
+      if (participant.status === 'joined') {
+        io.to(`user:${participant.userId}`).emit(
+          'call:group:peer-left',
+          {
+            callId,
+            userId: id,
+            reason,
+          },
+        )
+      }
+    }
+  }
+
+  emitGroupStatus(session, id, 'left', reason)
+
+  return session
+}
+
+function relayGroupCallSignal(socket, payload, eventName, fieldName) {
+  const callId = payload?.callId
+  const session =
+    typeof callId === 'string'
+      ? groupCallSessions.get(callId)
+      : null
+
+  if (!session) return
+
+  const fromId = String(socket.data.userId)
+  const sender = session.members.get(fromId)
+  const toId =
+    typeof payload.toUserId === 'string'
+      ? payload.toUserId
+      : ''
+  const receiver = session.members.get(toId)
+
+  if (
+    !sender ||
+    sender.status !== 'joined' ||
+    sender.socketId !== socket.id ||
+    !receiver ||
+    receiver.status !== 'joined' ||
+    !receiver.socketId
+  ) {
+    return
+  }
+
+  const signal = payload[fieldName]
+
+  if (!signal || typeof signal !== 'object') return
+
+  if (fieldName === 'offer' || fieldName === 'answer') {
+    if (
+      !['offer', 'answer'].includes(signal.type) ||
+      typeof signal.sdp !== 'string' ||
+      signal.sdp.length > 250000
+    ) {
+      return
+    }
+  } else if (
+    typeof signal.candidate !== 'string' ||
+    signal.candidate.length > 8192
+  ) {
+    return
+  }
+
+  io.to(receiver.socketId).emit(eventName, {
+    callId,
+    fromUserId: fromId,
+    fromUser: publicCallUser(sender.user),
+    [fieldName]: signal,
+  })
 }
 
 function relayCallSignal(socket, payload, eventName, fieldName) {
@@ -437,6 +605,394 @@ io.on('connection', (socket) => {
     }
   })
 
+  socket.on('call:group:start', async (payload = {}) => {
+    const callId =
+      typeof payload.callId === 'string' ? payload.callId : ''
+    const mode = payload.mode === 'video' ? 'video' : 'audio'
+    const rawIds = Array.isArray(payload.participantIds)
+      ? payload.participantIds
+      : []
+    const inviteeIds = [...new Set(rawIds.map((id) => String(id)))]
+
+    if (
+      !/^[\w-]{8,100}$/.test(callId) ||
+      inviteeIds.length < 1 ||
+      inviteeIds.length > 3 ||
+      inviteeIds.some((id) => !isValidObjectId(id) || id === userId)
+    ) {
+      socket.emit('call:error', {
+        callId,
+        message: 'Choose between one and three valid contacts for a group call.',
+      })
+      return
+    }
+
+    if (activeCallByUser.has(userId)) {
+      socket.emit('call:error', {
+        callId,
+        message: 'Finish your current call before starting another one.',
+      })
+      return
+    }
+
+    if (groupCallSessions.has(callId) || callSessions.has(callId)) {
+      socket.emit('call:error', {
+        callId,
+        message: 'This call identifier is already in use.',
+      })
+      return
+    }
+
+    try {
+      const relationChecks = await Promise.all(
+        inviteeIds.map((participantId) =>
+          Conversation.exists({
+            isGroup: { $ne: true },
+            participants: { $all: [userId, participantId] },
+            $expr: {
+              $eq: [{ $size: '$participants' }, 2],
+            },
+          }),
+        ),
+      )
+
+      if (relationChecks.some((exists) => !exists)) {
+        socket.emit('call:error', {
+          callId,
+          message:
+            'You can only invite people you already have a direct ChatWave conversation with.',
+        })
+        return
+      }
+
+      const users = await User.find({
+        _id: { $in: inviteeIds },
+      }).select('_id displayName userId avatarUrl')
+
+      if (users.length !== inviteeIds.length) {
+        socket.emit('call:error', {
+          callId,
+          message: 'One or more selected contacts could not be found.',
+        })
+        return
+      }
+
+      if (activeCallByUser.has(userId)) {
+        socket.emit('call:error', {
+          callId,
+          message: 'Finish your current call before starting another one.',
+        })
+        return
+      }
+
+      const caller = await User.findById(userId).select(
+        '_id displayName userId avatarUrl',
+      )
+
+      if (!caller) {
+        socket.emit('call:error', {
+          callId,
+          message: 'Your account could not be found.',
+        })
+        return
+      }
+
+      const unavailable = []
+      const invitees = users.filter((user) => {
+        const id = String(user._id)
+
+        if (!io.isUserOnline(id)) {
+          unavailable.push({
+            ...publicCallUser(user),
+            status: 'offline',
+          })
+          return false
+        }
+
+        if (activeCallByUser.has(id)) {
+          unavailable.push({
+            ...publicCallUser(user),
+            status: 'busy',
+          })
+          return false
+        }
+
+        return true
+      })
+
+      if (!invitees.length) {
+        socket.emit('call:error', {
+          callId,
+          message: 'All selected contacts are offline or already in a call.',
+        })
+        return
+      }
+
+      const members = new Map()
+      members.set(userId, {
+        userId,
+        user: caller,
+        socketId: socket.id,
+        status: 'joined',
+        role: 'host',
+      })
+
+      for (const invitee of invitees) {
+        const id = String(invitee._id)
+        members.set(id, {
+          userId: id,
+          user: invitee,
+          socketId: null,
+          status: 'invited',
+          role: 'participant',
+        })
+      }
+
+      const session = {
+        callId,
+        hostId: userId,
+        mode,
+        conversationId:
+          typeof payload.conversationId === 'string'
+            ? payload.conversationId
+            : '',
+        members,
+        createdAt: Date.now(),
+      }
+
+      groupCallSessions.set(callId, session)
+      activeCallByUser.set(userId, callId)
+
+      for (const invitee of invitees) {
+        const id = String(invitee._id)
+        activeCallByUser.set(id, callId)
+
+        io.to(`user:${id}`).emit('call:group:incoming', {
+          callId,
+          conversationId: session.conversationId,
+          mode,
+          caller: publicCallUser(caller),
+          participants: [
+            {
+              ...publicCallUser(caller),
+              status: 'joined',
+              role: 'host',
+            },
+          ],
+          invitedCount: invitees.length,
+        })
+      }
+
+      socket.emit('call:group:started', {
+        callId,
+        mode,
+        participants: getGroupMemberList(session),
+        unavailable,
+      })
+
+      const timeout = setTimeout(() => {
+        const pending = groupCallSessions.get(callId)
+
+        if (!pending) return
+
+        const waiting = [...pending.members.values()].filter(
+          (member) => member.status === 'invited',
+        )
+
+        for (const member of waiting) {
+          pending.members.delete(member.userId)
+
+          if (activeCallByUser.get(member.userId) === callId) {
+            activeCallByUser.delete(member.userId)
+          }
+
+          io.to(`user:${member.userId}`).emit('call:group:ended', {
+            callId,
+            reason: 'missed',
+            endedByUserId: userId,
+          })
+
+          emitGroupStatus(pending, member.userId, 'missed')
+        }
+
+        const joined = [...pending.members.values()].filter(
+          (member) => member.status === 'joined',
+        )
+
+        if (joined.length <= 1) {
+          clearGroupCall(callId, 'unanswered', userId)
+        }
+      }, 45000)
+
+      groupCallTimeouts.set(callId, timeout)
+    } catch (error) {
+      console.error('Could not start group call:', error.message)
+
+      socket.emit('call:error', {
+        callId,
+        message: 'Could not start this group call.',
+      })
+    }
+  })
+
+  socket.on('call:group:accept', (payload = {}) => {
+    const callId = payload.callId
+    const session =
+      typeof callId === 'string'
+        ? groupCallSessions.get(callId)
+        : null
+    const member = session?.members.get(userId)
+
+    if (
+      !session ||
+      !member ||
+      member.status !== 'invited' ||
+      activeCallByUser.get(userId) !== callId
+    ) {
+      socket.emit('call:group:ended', {
+        callId,
+        reason: 'unavailable',
+      })
+      return
+    }
+
+    member.status = 'joined'
+    member.socketId = socket.id
+
+    const existingParticipants = [...session.members.values()]
+      .filter(
+        (participant) =>
+          participant.status === 'joined' &&
+          participant.userId !== userId,
+      )
+      .map((participant) => publicCallUser(participant.user))
+
+    socket.emit('call:group:joined', {
+      callId,
+      mode: session.mode,
+      hostId: session.hostId,
+      participants: existingParticipants,
+    })
+
+    for (const participant of session.members.values()) {
+      if (
+        participant.status === 'joined' &&
+        participant.userId !== userId
+      ) {
+        io.to(`user:${participant.userId}`).emit(
+          'call:group:peer-joined',
+          {
+            callId,
+            user: publicCallUser(member.user),
+          },
+        )
+      }
+    }
+
+    emitGroupStatus(session, userId, 'joined')
+
+    const stillInvited = [...session.members.values()].some(
+      (participant) => participant.status === 'invited',
+    )
+
+    if (!stillInvited) {
+      const timeout = groupCallTimeouts.get(callId)
+      if (timeout) clearTimeout(timeout)
+      groupCallTimeouts.delete(callId)
+    }
+  })
+
+  socket.on('call:group:reject', (payload = {}) => {
+    const callId = payload.callId
+    const session =
+      typeof callId === 'string'
+        ? groupCallSessions.get(callId)
+        : null
+    const member = session?.members.get(userId)
+
+    if (!session || !member || member.status !== 'invited') return
+
+    session.members.delete(userId)
+
+    if (activeCallByUser.get(userId) === callId) {
+      activeCallByUser.delete(userId)
+    }
+
+    io.to(`user:${userId}`).emit('call:group:ended', {
+      callId,
+      reason: 'rejected',
+    })
+
+    emitGroupStatus(session, userId, 'declined')
+
+    const pendingOrJoined = [...session.members.values()].filter(
+      (participant) =>
+        participant.userId !== session.hostId &&
+        ['invited', 'joined'].includes(participant.status),
+    )
+
+    if (!pendingOrJoined.length) {
+      clearGroupCall(callId, 'declined', userId)
+    }
+  })
+
+  socket.on('call:group:offer', (payload = {}) => {
+    relayGroupCallSignal(
+      socket,
+      payload,
+      'call:group:offer',
+      'offer',
+    )
+  })
+
+  socket.on('call:group:answer', (payload = {}) => {
+    relayGroupCallSignal(
+      socket,
+      payload,
+      'call:group:answer',
+      'answer',
+    )
+  })
+
+  socket.on('call:group:ice-candidate', (payload = {}) => {
+    relayGroupCallSignal(
+      socket,
+      payload,
+      'call:group:ice-candidate',
+      'candidate',
+    )
+  })
+
+  socket.on('call:group:leave', (payload = {}) => {
+    const callId = payload.callId
+    const session =
+      typeof callId === 'string'
+        ? groupCallSessions.get(callId)
+        : null
+
+    if (!session || !session.members.has(userId)) return
+
+    removeGroupCallMember(callId, userId, 'left')
+  })
+
+  socket.on('call:group:end', (payload = {}) => {
+    const callId = payload.callId
+    const session =
+      typeof callId === 'string'
+        ? groupCallSessions.get(callId)
+        : null
+
+    if (
+      !session ||
+      session.hostId !== userId ||
+      session.members.get(userId)?.socketId !== socket.id
+    ) {
+      return
+    }
+
+    clearGroupCall(callId, 'ended', userId)
+  })
+
   socket.on('call:invite', async (payload = {}) => {
     try {
       const conversationId = payload.conversationId
@@ -673,18 +1229,33 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', async () => {
     const activeCallId = activeCallByUser.get(userId)
-    const session = activeCallId
-      ? callSessions.get(activeCallId)
+    const groupSession = activeCallId
+      ? groupCallSessions.get(activeCallId)
       : null
 
     if (
-      session &&
-      (
-        session.callerSocketId === socket.id ||
-        session.calleeSocketId === socket.id
-      )
+      groupSession &&
+      groupSession.members.get(userId)?.socketId === socket.id
     ) {
-      sendCallEnded(activeCallId, userId, 'connection-lost')
+      removeGroupCallMember(
+        activeCallId,
+        userId,
+        'connection-lost',
+      )
+    } else {
+      const session = activeCallId
+        ? callSessions.get(activeCallId)
+        : null
+
+      if (
+        session &&
+        (
+          session.callerSocketId === socket.id ||
+          session.calleeSocketId === socket.id
+        )
+      ) {
+        sendCallEnded(activeCallId, userId, 'connection-lost')
+      }
     }
 
     const remaining = Math.max(

@@ -324,7 +324,7 @@ function App() {
                   <span className="welcome-icon">
                     <Icon name="shield" size={23} />
                   </span>
-                  <h2>Opening ChatWave</h2>
+                  <h2>Opening Talksy</h2>
                   <p>Loading your conversations…</p>
                 </div>
               </div>
@@ -375,7 +375,7 @@ function App() {
             <span className="brand-mark">
               <WaveMark />
             </span>
-            <span>chatwave</span>
+            <span>Talksy</span>
           </a>
 
           <span className="status-pill">
@@ -443,7 +443,7 @@ function App() {
 
         <div className="visual-footer">
           <span>MEANINGFUL CONNECTIONS, MADE SIMPLE.</span>
-          <span>© 2026 ChatWave</span>
+          <span>© 2026 Talksy</span>
         </div>
       </section>
 
@@ -452,7 +452,7 @@ function App() {
           <span className="brand-mark">
             <WaveMark />
           </span>
-          <span>chatwave</span>
+          <span>Talksy</span>
         </div>
 
         <div className="form-wrap">
@@ -702,7 +702,7 @@ function App() {
                       ? otpSent
                         ? 'Reset password'
                         : 'Send reset code'
-                      : 'Sign in to ChatWave'}
+                      : 'Sign in to Talksy'}
               </span>
               <Icon name="arrow" size={19} />
             </button>
